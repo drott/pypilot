@@ -1,12 +1,22 @@
 #!/usr/bin/env python
 #
-#   Copyright (C) 2026 Sean D'Epagnier
+#   Copyright (C) 2026 Dominik Röttsches
 #
 # This Program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public
 # License as published by the Free Software Foundation; either
 # version 3 of the License, or (at your option) any later version.
 
+# To switch a running pypilot instance to use the N2K IMU:
+#
+#   pypilot_client imu.source=canbus
+#   pypilot_client imu.canbus_channel=can0   # optional, can0 is the default
+#
+# Both values are persistent; restart pypilot for the change to take effect.
+# To revert to the built-in RTIMULib sensor:
+#
+#   pypilot_client imu.source=rtimu
+#
 # N2K BoatIMU – drop-in replacement for BoatIMU (boatimu.py) that reads
 # NMEA 2000 PGNs from a Linux socketcan interface instead of RTIMULib.
 #
@@ -289,3 +299,122 @@ class N2KBoatIMU:
             if abs(pitch) > 35 or abs(roll) > 35:
                 warnings = 'alignment warning'
         self.warning.update(warnings)
+
+
+class _SimpleMessage:
+    """Minimal duck-type for can.Message used by _CanboatLogPlayer."""
+    __slots__ = ('arbitration_id', 'data', 'timestamp', 'is_extended_id')
+
+    def __init__(self, arbitration_id, data, timestamp):
+        self.arbitration_id = arbitration_id
+        self.data           = data
+        self.timestamp      = timestamp
+        self.is_extended_id = True
+
+
+class _CanboatLogPlayer:
+    """Plays back a canboat CSV log file via the same recv() interface as can.Bus.
+
+    File format (one decoded PGN per line):
+        ISO-timestamp,priority,pgn,src,dst,len,hex_byte,hex_byte,...
+
+    Only lines whose PGN is in PARSERS are served; all others are skipped.
+    The file is looped when exhausted.
+
+    recv() alternates between returning one message and returning None so that
+    _drain_can()'s tight loop exits cleanly after each message.
+    """
+
+    def __init__(self, path):
+        self._path = path
+        self._file = open(path, 'r')
+        self._return_none = False  # alternates per call
+
+    def recv(self, timeout=0):  # noqa: ARG002
+        # Alternate: deliver a message, then a None, then the next message, etc.
+        # This ensures _drain_can() processes one frame per outer loop iteration.
+        if self._return_none:
+            self._return_none = False
+            return None
+
+        while True:
+            line = self._file.readline()
+            if not line:
+                self._file.seek(0)
+                continue
+            parts = line.split(',')
+            if len(parts) < 7:
+                continue
+            try:
+                priority = int(parts[1])
+                pgn      = int(parts[2])
+                src      = int(parts[3])
+                data_len = int(parts[5])
+                data     = bytes(int(x, 16) for x in parts[6:6 + data_len])
+            except (ValueError, IndexError):
+                continue
+            if pgn not in PARSERS:
+                continue
+
+            # Reconstruct 29-bit J1939 arbitration ID
+            dp  = (pgn >> 16) & 0x01
+            pf  = (pgn >> 8)  & 0xFF
+            ps  = pgn & 0xFF           # all target PGNs have pf >= 240 (broadcast)
+            arb = (priority << 26) | (dp << 24) | (pf << 16) | (ps << 8) | src
+
+            self._return_none = True
+            return _SimpleMessage(arb, data, time.time())
+
+    def close(self):
+        self._file.close()
+
+
+def main():
+    from server import pypilotServer
+    from client import pypilotClient
+
+    channel = 'can0'
+    logfile = None
+    for arg in sys.argv[1:]:
+        if arg.startswith('@'):
+            logfile = arg[1:]
+        elif not arg.startswith('-'):
+            channel = arg
+
+    server = pypilotServer()
+    client = pypilotClient(server)
+    imu = N2KBoatIMU(client, channel=channel)
+
+    if logfile:
+        print('replaying', logfile)
+        imu._bus = _CanboatLogPlayer(logfile)
+
+    FIELDS = ['heading', 'pitch', 'roll', 'heel',
+              'headingrate', 'headingrate_lowpass', 'headingraterate_lowpass']
+
+    lastprint = 0
+    while True:
+        t0 = time.monotonic()
+        server.poll()
+        client.poll()
+        data = imu.read()
+        imu.poll()
+
+        if data and t0 - lastprint > 0.25:
+            parts = '  '.join(f'{k} {data[k]:7.2f}' for k in FIELDS)
+            sys.stdout.write('\r' + parts + '   ')
+            sys.stdout.flush()
+            lastprint = t0
+        elif not data and t0 - lastprint > 1.0:
+            source = logfile if logfile else channel
+            sys.stdout.write('\rwaiting for N2K data from ' + source + '...')
+            sys.stdout.flush()
+            lastprint = t0
+
+        dt = 1.0 / imu.rate.value - (time.monotonic() - t0)
+        if dt > 0:
+            time.sleep(dt)
+
+
+if __name__ == '__main__':
+    main()
