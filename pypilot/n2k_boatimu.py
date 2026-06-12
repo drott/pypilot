@@ -19,12 +19,8 @@
 #
 # N2K BoatIMU – drop-in replacement for BoatIMU (boatimu.py) that reads
 # NMEA 2000 PGNs from a Linux socketcan interface instead of RTIMULib.
-#
-# Supported PGNs (parsed by nmea2000_pgns.py):
-#   127250  Vessel Heading      20 Hz  → heading
-#   127251  Rate of Turn        20 Hz  → headingrate
-#   127257  Attitude            10 Hz  → pitch, roll
-#   127252  Heave               10 Hz  → (stored, not used further)
+# Frame reading and parsing lives in n2k_imureader.py (N2KImuReader); this module
+# adapts that state to the pypilot BoatIMU value interface.
 #
 # Alignment note:
 #   The NMEA 2000 compass is a finished instrument that already outputs angles
@@ -46,13 +42,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from boatimu import FrequencyValue, TimeValue, QuaternionValue, heading_filter
 from values import EnumProperty, Property, RangeProperty, SensorValue, StringValue
 
-try:
-    import can
-except ImportError:
-    can = None
-    print('python-can not found; CAN bus IMU unavailable')
-
-from nmea2000_pgns import pgn_from_id, PARSERS
+from n2k_imureader import N2KImuReader
 
 
 class _NullProcess:
@@ -92,15 +82,7 @@ class N2KBoatIMU:
         self.auto_cal = _NullProcess()
 
         self._setup_values()
-        self._open_bus()
-
-        # Latest values received from CAN frames
-        self._heading_rad     = None
-        self._rot_rad_s       = None
-        self._pitch_rad       = None
-        self._roll_rad        = None
-        self._heave_m         = None
-        self._last_heading_ts = 0.0   # monotonic time of last PGN 127250
+        self.reader = N2KImuReader(channel=channel)
 
         # Previous-cycle values for differentiation
         self._prev_headingrate = 0.0
@@ -111,10 +93,6 @@ class N2KBoatIMU:
         self._heel        = 0.0
         self._heading_off_last = 3000  # invalid sentinel to force filter snap on first read
         self.last_imuread = time.monotonic() + 4  # suppress startup failure messages
-
-        # Offset to convert msg.timestamp (epoch) to monotonic time.
-        # Computed once; small drift over a session is acceptable.
-        self._epoch_to_mono = time.monotonic() - time.time()
 
     def _setup_values(self):
         def reg(vtype, name, *args, **kwargs):
@@ -144,69 +122,16 @@ class N2KBoatIMU:
             self.SensorValues[name] = reg(SensorValue, name, directional=(name in directional))
         self.SensorValues['fusionQPose'] = reg(SensorValue, 'fusionQPose', fmt='%.10f')
 
-    def _open_bus(self):
-        if can is None:
-            self._bus = None
-            return
-        try:
-            self._bus = can.Bus(interface='socketcan', channel=self.channel)
-            print('CAN bus IMU opened on', self.channel)
-        except Exception as e:
-            print('failed to open CAN bus on', self.channel, ':', e)
-            self._bus = None
-
-    # ------------------------------------------------------------------
-    # CAN receive
-    # ------------------------------------------------------------------
-
-    def _drain_can(self):
-        """Non-blocking: consume all queued CAN frames."""
-        if not self._bus:
-            return
-        while True:
-            msg = self._bus.recv(timeout=0)
-            if msg is None:
-                break
-            self._parse_frame(msg)
-
-    def _parse_frame(self, msg):
-        if not msg.is_extended_id:
-            return
-        pgn = pgn_from_id(msg.arbitration_id)
-        parser = PARSERS.get(pgn)
-        if parser is None:
-            return
-        result = parser(bytes(msg.data))
-        if result is None:
-            return
-        t = msg.timestamp + self._epoch_to_mono
-        if pgn == 127250:
-            self._heading_rad     = result['heading_rad']
-            self._last_heading_ts = t
-        elif pgn == 127251:
-            self._rot_rad_s = result['rate_rad_s']
-        elif pgn == 127257:
-            if result.get('pitch_rad') is not None:
-                self._pitch_rad = result['pitch_rad']
-            if result.get('roll_rad') is not None:
-                self._roll_rad = result['roll_rad']
-        elif pgn == 127252:
-            self._heave_m = result['heave_m']
-
-    # ------------------------------------------------------------------
-    # Public interface
-    # ------------------------------------------------------------------
-
     def read(self):
         """Drain CAN buffer, compute outputs, update SensorValues.
 
         Returns the same data dict as BoatIMU.read(), or False when no
         fresh heading is available.
         """
-        self._drain_can()
+        self.reader.poll()
         t0 = time.monotonic()
 
-        if self._heading_rad is None or t0 - self._last_heading_ts > 1.0:
+        if self.reader.heading_rad is None or t0 - self.reader.last_heading_time > 1.0:
             if self.frequency.value:
                 self.frequency.set(False)
                 for sv in self.SensorValues.values():
@@ -219,9 +144,9 @@ class N2KBoatIMU:
 
         # The compass already outputs vessel-frame angles.
         # heading_off is the only user trim applied here.
-        heading_deg = (math.degrees(self._heading_rad) + self.heading_off.value) % 360
-        pitch_deg   = math.degrees(self._pitch_rad) if self._pitch_rad is not None else 0.0
-        roll_deg    = math.degrees(self._roll_rad)  if self._roll_rad  is not None else 0.0
+        heading_deg = (math.degrees(self.reader.heading_rad) + self.heading_off.value) % 360
+        pitch_deg   = math.degrees(self.reader.pitch_rad) if self.reader.pitch_rad is not None else 0.0
+        roll_deg    = math.degrees(self.reader.roll_rad)  if self.reader.roll_rad  is not None else 0.0
 
         # fusionQPose for downstream consumers (sensors.py GPS prediction etc.)
         fusionQPose = _euler_to_quaternion(heading_deg, pitch_deg, roll_deg)
@@ -232,10 +157,10 @@ class N2KBoatIMU:
         dt = max(dt, 1e-3)
 
         # Heading rate from PGN 127251; fall back to differentiation
-        if self._rot_rad_s is not None:
-            headingrate = math.degrees(self._rot_rad_s)
+        if self.reader.rate_rad_s is not None:
+            headingrate = math.degrees(self.reader.rate_rad_s)
         else:
-            prev_heading = (math.degrees(self._heading_rad) + self.heading_off.value) % 360
+            prev_heading = (math.degrees(self.reader.heading_rad) + self.heading_off.value) % 360
             headingrate  = (heading_deg - prev_heading) / dt
 
         headingraterate = (headingrate - self._prev_headingrate) / dt
@@ -299,122 +224,3 @@ class N2KBoatIMU:
             if abs(pitch) > 35 or abs(roll) > 35:
                 warnings = 'alignment warning'
         self.warning.update(warnings)
-
-
-class _SimpleMessage:
-    """Minimal duck-type for can.Message used by _CanboatLogPlayer."""
-    __slots__ = ('arbitration_id', 'data', 'timestamp', 'is_extended_id')
-
-    def __init__(self, arbitration_id, data, timestamp):
-        self.arbitration_id = arbitration_id
-        self.data           = data
-        self.timestamp      = timestamp
-        self.is_extended_id = True
-
-
-class _CanboatLogPlayer:
-    """Plays back a canboat CSV log file via the same recv() interface as can.Bus.
-
-    File format (one decoded PGN per line):
-        ISO-timestamp,priority,pgn,src,dst,len,hex_byte,hex_byte,...
-
-    Only lines whose PGN is in PARSERS are served; all others are skipped.
-    The file is looped when exhausted.
-
-    recv() alternates between returning one message and returning None so that
-    _drain_can()'s tight loop exits cleanly after each message.
-    """
-
-    def __init__(self, path):
-        self._path = path
-        self._file = open(path, 'r')
-        self._return_none = False  # alternates per call
-
-    def recv(self, timeout=0):  # noqa: ARG002
-        # Alternate: deliver a message, then a None, then the next message, etc.
-        # This ensures _drain_can() processes one frame per outer loop iteration.
-        if self._return_none:
-            self._return_none = False
-            return None
-
-        while True:
-            line = self._file.readline()
-            if not line:
-                self._file.seek(0)
-                continue
-            parts = line.split(',')
-            if len(parts) < 7:
-                continue
-            try:
-                priority = int(parts[1])
-                pgn      = int(parts[2])
-                src      = int(parts[3])
-                data_len = int(parts[5])
-                data     = bytes(int(x, 16) for x in parts[6:6 + data_len])
-            except (ValueError, IndexError):
-                continue
-            if pgn not in PARSERS:
-                continue
-
-            # Reconstruct 29-bit J1939 arbitration ID
-            dp  = (pgn >> 16) & 0x01
-            pf  = (pgn >> 8)  & 0xFF
-            ps  = pgn & 0xFF           # all target PGNs have pf >= 240 (broadcast)
-            arb = (priority << 26) | (dp << 24) | (pf << 16) | (ps << 8) | src
-
-            self._return_none = True
-            return _SimpleMessage(arb, data, time.time())
-
-    def close(self):
-        self._file.close()
-
-
-def main():
-    from server import pypilotServer
-    from client import pypilotClient
-
-    channel = 'can0'
-    logfile = None
-    for arg in sys.argv[1:]:
-        if arg.startswith('@'):
-            logfile = arg[1:]
-        elif not arg.startswith('-'):
-            channel = arg
-
-    server = pypilotServer()
-    client = pypilotClient(server)
-    imu = N2KBoatIMU(client, channel=channel)
-
-    if logfile:
-        print('replaying', logfile)
-        imu._bus = _CanboatLogPlayer(logfile)
-
-    FIELDS = ['heading', 'pitch', 'roll', 'heel',
-              'headingrate', 'headingrate_lowpass', 'headingraterate_lowpass']
-
-    lastprint = 0
-    while True:
-        t0 = time.monotonic()
-        server.poll()
-        client.poll()
-        data = imu.read()
-        imu.poll()
-
-        if data and t0 - lastprint > 0.25:
-            parts = '  '.join(f'{k} {data[k]:7.2f}' for k in FIELDS)
-            sys.stdout.write('\r' + parts + '   ')
-            sys.stdout.flush()
-            lastprint = t0
-        elif not data and t0 - lastprint > 1.0:
-            source = logfile if logfile else channel
-            sys.stdout.write('\rwaiting for N2K data from ' + source + '...')
-            sys.stdout.flush()
-            lastprint = t0
-
-        dt = 1.0 / imu.rate.value - (time.monotonic() - t0)
-        if dt > 0:
-            time.sleep(dt)
-
-
-if __name__ == '__main__':
-    main()
