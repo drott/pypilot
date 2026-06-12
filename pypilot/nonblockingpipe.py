@@ -109,8 +109,10 @@ class SocketNonBlockingPipeEnd(LineBufferedNonBlockingSocket):
             print(_('failed to encode data socket!'), self.name, e)
             return False
 
+_have_linebuffer = False
 try:
     from pypilot.linebuffer import linebuffer
+    _have_linebuffer = True
 except ImportError:
     pass
 
@@ -197,7 +199,7 @@ class NoMPLineBufferedPipeEnd:
         self.lines = []
 
     def fileno(self):
-        return 0
+        return None  # in-memory pipe; no OS file descriptor
 
     def flush(self):
         pass
@@ -227,7 +229,7 @@ class NoMPLineBufferedPipeEnd:
 
 def NonBlockingPipe(name, use_multiprocessing, recvfailok=True, sendfailok=False):
     if use_multiprocessing:
-        if 1:
+        if _have_linebuffer:
             # os pipe has lowest cpu usage
             r0, w0 = os.pipe()
             r1, w1 = os.pipe()
