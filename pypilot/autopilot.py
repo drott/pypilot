@@ -97,7 +97,15 @@ class Autopilot:
 
         self.server = pypilotServer()
         self.client = pypilotClient(self.server, use_udp=True)
-        self.boatimu = BoatIMU(self.client)
+        imu_source = self.client.register(
+            EnumProperty('imu.source', 'rtimu', ['rtimu', 'canbus'], persistent=True))
+        imu_channel = self.client.register(
+            StringValue('imu.canbus_channel', 'can0', persistent=True))
+        if imu_source.value == 'canbus':
+            from canbus_boatimu import CanBusBoatIMU
+            self.boatimu = CanBusBoatIMU(self.client, channel=imu_channel.value)
+        else:
+            self.boatimu = BoatIMU(self.client)
         self.sensors = Sensors(self.client, self.boatimu)
         self.servo = servo.Servo(self.client, self.sensors)
         self.version = self.register(Value, 'version', 'pypilot' + ' ' + strversion)
