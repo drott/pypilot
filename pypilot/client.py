@@ -127,6 +127,7 @@ class pypilotClient:
 
         if host and type(host) != str:
             # host is the server object for direct pipe connection
+            self.connection_in_progress = False
             self.server = host
             self.connection = host.pipe()
             self.poller = select.poll()
@@ -290,7 +291,8 @@ class pypilotClient:
         # send any delayed watched values
         self.values.send_watches()
 
-        if not self.connection.fileno():
+        fileno = self.connection.fileno()
+        if fileno is not None and not fileno:
             self.disconnect() # connection closed
             return
         
