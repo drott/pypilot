@@ -7,7 +7,7 @@
 # License as published by the Free Software Foundation; either
 # version 3 of the License, or (at your option) any later version.
 
-# CAN bus BoatIMU – drop-in replacement for BoatIMU (boatimu.py) that reads
+# N2K BoatIMU – drop-in replacement for BoatIMU (boatimu.py) that reads
 # NMEA 2000 PGNs from a Linux socketcan interface instead of RTIMULib.
 #
 # Supported PGNs (parsed by nmea2000_pgns.py):
@@ -66,7 +66,7 @@ def _euler_to_quaternion(heading_deg, pitch_deg, roll_deg):
     ]
 
 
-class CanBusBoatIMU:
+class N2KBoatIMU:
     """BoatIMU backed by NMEA 2000 data over Linux socketcan.
 
     Public interface is identical to BoatIMU so the rest of the autopilot

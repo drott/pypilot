@@ -102,8 +102,8 @@ class Autopilot:
         imu_channel = self.client.register(
             StringValue('imu.canbus_channel', 'can0', persistent=True))
         if imu_source.value == 'canbus':
-            from canbus_boatimu import CanBusBoatIMU
-            self.boatimu = CanBusBoatIMU(self.client, channel=imu_channel.value)
+            from n2k_boatimu import N2KBoatIMU
+            self.boatimu = N2KBoatIMU(self.client, channel=imu_channel.value)
         else:
             self.boatimu = BoatIMU(self.client)
         self.sensors = Sensors(self.client, self.boatimu)
